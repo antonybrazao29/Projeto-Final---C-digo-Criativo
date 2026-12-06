@@ -220,34 +220,53 @@ function releaseAllKeys() {
 // =====================================================
 async function connectArduino() {
   const btn = document.getElementById("connect-btn");
+  let port = null;
 
   try {
-    // o clique do botão serve também de "gesto" para ativar o áudio
+    // el clic del botón también sirve para activar el audio
     await startOcarina();
 
-    serialPort = await navigator.serial.requestPort();
-    await serialPort.open({ baudRate: 9600 }); // tem de ser igual ao Serial.begin()
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 9600 }); // igual que Serial.begin()
+    serialPort = port;
 
     serialMode = true;
     if (btn) btn.textContent = "Arduino ligado ✔";
 
-    const decoder = new TextDecoderStream();
-    serialPort.readable.pipeTo(decoder.writable);
-    serialReader = decoder.readable.getReader();
-
+    const decoder = new TextDecoder();
     let buffer = "";
-    while (true) {
-      const { value, done } = await serialReader.read();
-      if (done) break;
-      buffer += value;
-      const lines = buffer.split("\n");
-      buffer = lines.pop();             // guarda a linha incompleta
-      for (const line of lines) handleSerialLine(line.trim());
+
+    // Si hay un error recuperable (basura del arranque del ESP8266),
+    // se vuelve a abrir el lector en vez de desconectar.
+    while (port.readable) {
+      serialReader = port.readable.getReader();
+      try {
+        while (true) {
+          const { value, done } = await serialReader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop();                 // guarda la línea incompleta
+          if (buffer.length > 200) buffer = ""; // descarta basura sin salto de línea
+
+          for (const line of lines) handleSerialLine(line.trim());
+        }
+      } catch (err) {
+        console.warn("Error de lectura (se continúa):", err.name, err.message);
+        buffer = "";
+      } finally {
+        serialReader.releaseLock();
+      }
     }
   } catch (err) {
-    console.error("Erro na ligação ao Arduino:", err);
+    console.error("Error en la conexión:", err.name, err.message);
   } finally {
-    // desligou ou deu erro: volta ao modo teclado
+    // cierra el puerto para poder volver a conectar
+    try { if (port) await port.close(); } catch (e) {}
+    serialPort = null;
+    serialReader = null;
+
     serialMode = false;
     blowStrength = 1;
     for (let h of holes) h.covered = false;
