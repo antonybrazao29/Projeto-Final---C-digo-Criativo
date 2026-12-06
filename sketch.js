@@ -19,14 +19,16 @@ let oscillator;
 let audioStarted = false;
 let currentNote = "—";
 
-// ---------- NOVO: estado do Arduino ----------
-let serialMode = false;     // true quando o Arduino está ligado
-let blowStrength = 1;       // 0 a 1 (no teclado fica sempre 1)
-const BLOW_THRESHOLD = 0.08; // abaixo disto considera-se "não está a soprar"
-const MAX_AMP = 0.25;        // volume máximo do oscilador
+// ---------- Estado de la placa ----------
+let serialMode = false;      // true cuando la placa está conectada
+const NOTE_AMP = 0.18;       // volumen del sonido
 let serialPort = null;
 let serialReader = null;
-// ---------------------------------------------
+
+// ---------- Diagnóstico ----------
+let lastLine = "(nada recibido)";
+let linesReceived = 0;
+// ----------------------------------------
 
 let fingering = {
   "111111111111": { frequency: 440.00, note: "LA4" },
@@ -61,16 +63,31 @@ function setup() {
 
   window.addEventListener("blur", releaseAllKeys);
 
-  // ---------- NOVO: botão de ligação ----------
-  const btn = document.getElementById("connect-btn");
-  if (btn) {
-    if (!("serial" in navigator)) {
-      btn.disabled = true;
-      btn.textContent = "Web Serial não suportada (usa Chrome/Edge)";
-    } else {
-      btn.addEventListener("click", connectArduino);
-    }
+  setupConnectButton();
+}
+
+// Usa el botón del HTML si existe; si no, lo crea encima del canvas
+function setupConnectButton() {
+  let btn = document.getElementById("connect-btn");
+
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "connect-btn";
+    btn.textContent = "Ligar Arduino";
+    btn.style.cssText =
+      "display:block;margin:0 auto 16px;padding:10px 22px;" +
+      "border:1px solid #4a9dd3;border-radius:999px;background:transparent;" +
+      "color:#4a9dd3;font-weight:600;cursor:pointer;";
+    const stage = document.getElementById("instrument-stage");
+    stage.parentNode.insertBefore(btn, stage);
   }
+
+  if (!("serial" in navigator)) {
+    btn.disabled = true;
+    btn.textContent = "Web Serial no soportada (usa Chrome/Edge)";
+    return;
+  }
+  btn.addEventListener("click", connectArduino);
 }
 
 function draw() {
@@ -93,16 +110,12 @@ function draw() {
   fill(100, 115, 125);
   textSize(14);
   textStyle(NORMAL);
-  text(serialMode ? "Arduino ligado" : "Use the keyboard to play", 400, 540);
+  text(serialMode ? "Placa conectada" : "Use the keyboard to play", 400, 540);
 
-  // ---------- NOVO: barra do sopro ----------
-  if (serialMode) {
-    noStroke();
-    fill(8, 38, 64);
-    rect(350, 560, 100, 8, 4);
-    fill(74, 157, 211);
-    rect(350, 560, 100 * blowStrength, 8, 4);
-  }
+  // Diagnóstico: última línea recibida de la placa
+  fill(255);
+  textSize(12);
+  text("RX: " + lastLine + "  (" + linesReceived + ")", 400, 600);
 }
 
 function drawHoles() {
@@ -157,7 +170,7 @@ function updateOcarinaSound() {
 
   let result = fingering[combination];
 
-  // combinação inválida OU (modo Arduino e sem sopro) -> silêncio
+  // combinación inválida -> silencio
   if (result === undefined) {
     currentNote = "-";
     oscillator.amp(0, 0.08);
@@ -166,20 +179,11 @@ function updateOcarinaSound() {
 
   currentNote = result.note;
   oscillator.freq(result.frequency, 0.08);
-
-  if (serialMode) {
-    if (blowStrength < BLOW_THRESHOLD) {
-      oscillator.amp(0, 0.08);          // sem sopro, sem som
-    } else {
-      oscillator.amp(blowStrength * MAX_AMP, 0.05);
-    }
-  } else {
-    oscillator.amp(0.18, 0.08);         // teclado: volume fixo como antes
-  }
+  oscillator.amp(NOTE_AMP, 0.08);
 }
 
 function keyPressed(event) {
-  if (serialMode) return false;         // ignora teclado com Arduino ligado
+  if (serialMode) return false;         // ignora el teclado con la placa conectada
 
   startOcarina();
   let pressedKey = event.key.toLowerCase();
@@ -210,34 +214,41 @@ function keyReleased(event) {
 }
 
 function releaseAllKeys() {
-  if (serialMode) return;               // o Arduino é que manda
+  if (serialMode) return;               // la placa manda
   for (let h of holes) h.covered = false;
   updateOcarinaSound();
 }
 
 // =====================================================
-//  NOVO: ligação ao Arduino (Web Serial API)
+//  Conexión con la placa (Web Serial API)
 // =====================================================
 async function connectArduino() {
   const btn = document.getElementById("connect-btn");
   let port = null;
 
   try {
-    // el clic del botón también sirve para activar el audio
-    await startOcarina();
+    // Activa el audio sin esperar, para que requestPort() conserve el clic válido
+    startOcarina().catch((e) => console.warn("Audio:", e));
 
     port = await navigator.serial.requestPort();
     await port.open({ baudRate: 9600 }); // igual que Serial.begin()
     serialPort = port;
 
+    // Evita que la señal DTR/RTS reinicie o bloquee el ESP8266 al abrir el puerto
+    try {
+      await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    } catch (e) {}
+
     serialMode = true;
-    if (btn) btn.textContent = "Arduino ligado ✔";
+    linesReceived = 0;
+    lastLine = "(esperando datos...)";
+    if (btn) btn.textContent = "Placa conectada ✔";
 
     const decoder = new TextDecoder();
     let buffer = "";
 
-    // Si hay un error recuperable (basura del arranque del ESP8266),
-    // se vuelve a abrir el lector en vez de desconectar.
+    // Un error de lectura (basura del arranque del ESP8266) no desconecta:
+    // se descarta y se sigue leyendo.
     while (port.readable) {
       serialReader = port.readable.getReader();
       try {
@@ -261,6 +272,7 @@ async function connectArduino() {
     }
   } catch (err) {
     console.error("Error en la conexión:", err.name, err.message);
+    lastLine = "ERROR: " + err.name;
   } finally {
     // cierra el puerto para poder volver a conectar
     try { if (port) await port.close(); } catch (e) {}
@@ -268,29 +280,27 @@ async function connectArduino() {
     serialReader = null;
 
     serialMode = false;
-    blowStrength = 1;
     for (let h of holes) h.covered = false;
     updateOcarinaSound();
     if (btn) btn.textContent = "Ligar Arduino";
   }
 }
 
-// Formato esperado: "101111100011,0.62"
-//   12 bits (mesma ordem do array holes) + vírgula + sopro de 0 a 1
+// Formato que envía la placa: "101111100011,1.00"
+//   12 bits (mismo orden que el array holes) + coma + valor fijo
 function handleSerialLine(line) {
+  linesReceived++;
+  lastLine = line;
+
   const parts = line.split(",");
   if (parts.length !== 2) return;
 
   const bits = parts[0];
-  const breath = parseFloat(parts[1]);
-  if (bits.length !== holes.length || isNaN(breath)) return;
+  if (bits.length !== holes.length || /[^01]/.test(bits)) return;
 
   for (let i = 0; i < holes.length; i++) {
     holes[i].covered = bits[i] === "1";
   }
-
-  // suavização para o volume não tremer
-  blowStrength = lerp(blowStrength, constrain(breath, 0, 1), 0.5);
 
   updateOcarinaSound();
 }
